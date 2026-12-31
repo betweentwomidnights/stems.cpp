@@ -170,12 +170,20 @@ Tensor attention(const Graph& g, Tensor q, Tensor k, Tensor v, bool mixed_precis
     const float scale = 1.f / std::sqrt((float)d);
     if (mixed_precision) {
         Tensor mask = bias ? ggml_cast(g, bias, GGML_TYPE_F16) : nullptr;
+        auto cast_kv = [&](Tensor x) {
+            Tensor y = ggml_cast(g, x, GGML_TYPE_F16);
+            return g.supports(y) ? y : ggml_cast(g, ggml_cont(g, x), GGML_TYPE_F16);
+        };
         auto flash = [&](Tensor fq, Tensor fk, Tensor fv) {
-            return ggml_flash_attn_ext(g, fq, ggml_cast(g, fk, GGML_TYPE_F16),
-                                        ggml_cast(g, fv, GGML_TYPE_F16), mask, scale, 0, 0);
+            return ggml_flash_attn_ext(g, fq, cast_kv(fk), cast_kv(fv), mask, scale, 0, 0);
         };
         Tensor y = flash(q, k, v);
         if (g.supports(y)) return y;
+        if (!ggml_is_contiguous(q)) {
+            q = ggml_cont(g, q);
+            y = flash(q, k, v);
+            if (g.supports(y)) return y;
+        }
 
         // Spectral heads are 24 or 32 wide. Use the smallest supported width
         // to limit extra padding, copies and attention work.
@@ -187,6 +195,8 @@ Tensor attention(const Graph& g, Tensor q, Tensor k, Tensor v, bool mixed_precis
             if (g.supports(y)) return ggml_cont(g, channel_slice(g, y, 0, (int)d));
         }
     }
+    if (!ggml_is_contiguous(q)) q = ggml_cont(g, q);
+    if (!ggml_is_contiguous(k)) k = ggml_cont(g, k);
     Tensor scores = ggml_scale(g, ggml_mul_mat(g, k, q), scale);
     if (bias) scores = ggml_add(g, scores, bias);
     Tensor probabilities = ggml_soft_max_inplace(g, scores);
@@ -280,16 +290,24 @@ class Network {
         const std::string attn = name + ".attention";
         Tensor normed = norm(g, w_, attn + ".norm", x, 1e-24f);
         Tensor packed = linear(g, w_, attn + ".qkv", normed, 3 * heads * head_dim, false);
-        auto head = [&](int i) {
-            Tensor t = ggml_cont(g, channel_slice(g, packed, i * heads * head_dim, heads * head_dim));
-            return ggml_reshape_4d(g, t, head_dim, heads, length, batch);
+        const size_t head_bytes = head_dim * packed->nb[0];
+        auto packed_heads = [&](int first, int count) {
+            return ggml_view_4d(g, packed, head_dim, count, length, batch, head_bytes,
+                                packed->nb[1], packed->nb[2], first * head_bytes);
         };
-        Tensor q = ggml_rope(g, head(0), positions, head_dim, 0);
-        Tensor k = ggml_rope(g, head(1), positions, head_dim, 0);
-        Tensor v = head(2);
-        auto swap = [&](Tensor t) { return ggml_cont(g, ggml_permute(g, t, 0, 2, 1, 3)); };
+        // Q and K are adjacent in the projection and have the same rotation.
+        // Rotate both in one operation without unpacking either set of heads.
+        Tensor qk = packed_heads(0, 2 * heads);
+        Tensor rotated = ggml_rope(g, qk, positions, head_dim, 0);
+        if (!g.supports(rotated)) rotated = ggml_rope(g, ggml_cont(g, qk), positions, head_dim, 0);
+        auto rotated_heads = [&](int first) {
+            return ggml_view_4d(g, rotated, head_dim, heads, length, batch, rotated->nb[1],
+                                rotated->nb[2], rotated->nb[3], first * rotated->nb[1]);
+        };
+        Tensor q = rotated_heads(0), k = rotated_heads(heads), v = packed_heads(2 * heads, heads);
         Tensor bias = !time && c_.band_bias ? expect(w_, attn + ".bias", length, length, heads) : nullptr;
-        Tensor y = attention(g, swap(q), swap(k), swap(v), mixed_precision_, bias);
+        Tensor y = attention(g, frame_band_swap(g, q), frame_band_swap(g, k), frame_band_swap(g, v),
+                             mixed_precision_, bias);
         if (c_.value_gain) {
             Tensor gain = ggml_reshape_4d(g, expect(w_, attn + ".value_gain", 1, 1, heads), 1, heads, 1, 1);
             y = ggml_add(g, y, ggml_mul(g, v, gain));

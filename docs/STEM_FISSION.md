@@ -79,6 +79,22 @@ shared ggml operations. Metal performance still needs measurement on Apple hardw
 On a separate two-second Large run, sampled device memory peaked at 3,596 MiB before
 and 3,794 MiB after the changes. The two Large runs also produced identical WAVs.
 
+On a six-second Large excerpt at `highest`, the four common axial feed-forward GEMM
+shapes accounted for about 13.9 s of recorded GPU time. The packed axial attention
+graph rotates Q and K together and casts the K/V views directly into the attention
+layout. It reduced contiguous copies from 85,251 to 17,859. Combined `CONT` and `CPY`
+GPU time fell from 8.27 s to 4.52 s on the RTX 5070 Laptop GPU. The four WAVs were
+byte-identical to the baseline. Against Meta BF16, per-stem SNR ranged from 28.09 to
+37.41 dB, with bass at 37.41 dB. Device-wide VRAM peaked at 4,308 MiB before and
+3,897 MiB after in one pair sampled every 500 ms. The graph uses shared ggml
+operations and checks backend support before using the strided inputs.
+
+| Large inference on the same excerpt | Baseline | Packed attention |
+| --- | ---: | ---: |
+| Profiling and VRAM sampling off, first pair | 138.85 s | 133.57 s |
+| Profiling and VRAM sampling off, repeat | 150.10 s | 142.67 s |
+| VRAM sampled, reverse run order | 143.31 s | 157.37 s |
+
 ## MSI measurements
 
 Windows 11, RTX 5070 Laptop GPU with 8 GB, CUDA 12.8, PyTorch 2.11. Native timings are
