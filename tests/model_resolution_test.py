@@ -74,5 +74,10 @@ case("TFC-TDF models (MDX-Net, MDX23C)",
      {"mdx_net_kim_vocal_2": "mdx_net_kim_vocal_2-17M-v1.0-F32.gguf",
       "mdx23c_drumsep": "mdx23c_drumsep-0.1B-v1.0-F32.gguf", "mel_band_roformer_kim": None})
 
+case("Stem Fission variants resolve independently",
+     ["stem_fission_v1_small-0.4B-v1.0-F16.gguf", "stem_fission_dereverb_v1_large-0.9B-v1.0-F16.gguf"],
+     {"stem_fission_v1_small": "stem_fission_v1_small-0.4B-v1.0-F16.gguf", "stem_fission_v1_large": None,
+      "stem_fission_dereverb_v1_large": "stem_fission_dereverb_v1_large-0.9B-v1.0-F16.gguf"})
+
 print(f"FAIL: {failures} case(s)" if failures else "PASS")
 sys.exit(1 if failures else 0)

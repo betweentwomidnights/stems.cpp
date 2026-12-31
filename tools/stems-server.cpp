@@ -140,6 +140,9 @@ const std::vector<std::pair<const char*, const char*>> kKnownModels = {
     {"bs_roformer_dereverb_room", R"(["noreverb","reverb"])"},
     {"mdx_net_kim_vocal_2", R"(["vocals","instrumental"])"},
     {"mdx23c_drumsep", R"(["kick","snare","toms","hh","ride","crash"])"},
+    {"stem_fission_v1_small", R"(["vocals","drums","bass","other"])"},
+    {"stem_fission_v1_large", R"(["vocals","drums","bass","other"])"},
+    {"stem_fission_dereverb_v1_large", R"(["vocals","reverb"])"},
 };
 
 // The /props fields beyond the shared runtime ones: the models directory and the file each
