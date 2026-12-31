@@ -133,6 +133,15 @@ def main():
         if not math.isfinite(args.seconds) or args.seconds < 1 / RATE:
             parser.error("--seconds must describe at least one sample")
         audio = fixture(args.seconds, wet_voice=args.model.startswith("dereverb-"))
+
+    if not torch.isfinite(audio).all():
+        parser.error("input samples must be finite")
+    # Match stems-split's WAV reader before either implementation sees the input.
+    # Float WAVs decoded from MP3 can contain samples outside full scale.
+    clipped = int((audio.abs() > 1).sum())
+    if clipped:
+        print(f"Clamped {clipped} input samples to the CLI's [-1, 1] range", flush=True)
+        audio = audio.clamp(-1, 1)
     source = args.work / "fixture.wav"
     save_wav(source, audio, RATE)
     reference = args.work / "reference"
