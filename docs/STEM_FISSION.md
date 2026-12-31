@@ -1,0 +1,94 @@
+# Meta Stem Fission
+
+| Upstream variant | stems.cpp model ID | Stems in output order | Mixed F16 size |
+| --- | --- | --- | ---: |
+| `v1-Small` | `stem_fission_v1_small` | vocals, drums, bass, other | 891 MB |
+| `v1-Large` | `stem_fission_v1_large` | vocals, drums, bass, other | 2,099 MB |
+| `dereverb-v1-Large` | `stem_fission_dereverb_v1_large` | vocals, reverb | 1,837 MB |
+
+The implementation follows Meta's [reference source at `5f4ab8b`](https://github.com/facebookresearch/stem-fission/tree/5f4ab8b5a12427bba01634497e80f1692f2d6693).
+Meta's [code](licenses/stem-fission.txt), [checkpoints](https://huggingface.co/facebook/stem-fission/tree/42d524af9997186360cc6a5dcc227c6100ac178a),
+and the [PupuM2D encoder weights](licenses/pupum2d.txt) are MIT licensed.
+
+## Convert and run
+
+Use Python 3.11 or newer with `torch`, `numpy` and `gguf`. Download the official `.pt` files
+for the chosen variant into a local folder. The converter checks each file against the SHA-256
+prefix from Meta's checkpoint manifest. For example, with the Hugging Face CLI installed:
+
+```sh
+mkdir -p models
+hf download facebook/stem-fission --revision 42d524af9997186360cc6a5dcc227c6100ac178a --include 'stem-fission-v1-Small-*.pt' --local-dir weights
+python tools/convert_stem_fission.py --model v1-Small --weights-dir weights --out models/
+stems-split --model models/stem_fission_v1_small-0.4B-v1.0-F16.gguf --input mix.wav --out stems --float32
+```
+
+`--out` accepts a filename or an existing directory. The default stores linear and convolution
+weights in F16 and retains the other weights in F32. `--f32` preserves full checkpoint weight
+precision. Inference uses the existing ggml runtime. The C ABI opens the same GGUF directly.
+The server finds it by model ID when its canonical filename is in `--models-dir`.
+
+`--quality` on the converter records the default pass count and overlap in the GGUF. `medium`
+uses half-chunk hops and a single pass. `high` uses the same hops and three passes for Large.
+`highest` uses quarter-chunk hops and three passes for Large. Small defaults to `medium`, and
+the other variants default to `highest`. The existing runtime `overlap` option overrides the hop.
+
+The model operates on stereo at 44.1 kHz with eight-second chunks. Small predicts four stems
+jointly. Large refines three separate estimates using one shared audio encoder. Large's `other`
+and dereverb's `reverb` are mixture residuals at the model sample rate. The existing CLI,
+library and server handle channel conversion and sample-rate conversion around the model.
+
+The spectral stages tile over frames with convolution halos. The axial stages tile over
+independent bands or frames and keep the full attention sequence. The stages reuse ggml workspace
+and keep their intermediate tokens and encoder features on the inference backend.
+
+## Compare with upstream
+
+Install Meta's reference package from the pinned source in a test environment with CUDA
+PyTorch. Run the parity harness with the same quality as the GGUF. It generates deterministic
+stereo test audio, compares each output WAV, and samples device-wide memory with `nvidia-smi`.
+
+```sh
+python tests/stem_fission_parity.py --model v1-Small --seconds 4.5 \
+  --weights-dir weights --gguf models/stem_fission_v1_small-0.4B-v1.0-F16.gguf \
+  --split build-cuda/bin/stems-split --work build-cuda/stem-fission-parity
+```
+
+`--input` accepts an existing stereo 44.1 kHz WAV for validation. `--reference-dtype float32`
+selects FP32 PyTorch, and `--reference-tile 32` limits the number of independent sequences it
+evaluates at once when the full FP32 activations exceed GPU memory. Use `--min-snr` for a
+per-stem comparison or `--max-mix-error-db` to bound the discrepancy relative to the mixture.
+
+## MSI measurements
+
+Windows 11, RTX 5070 Laptop GPU with 8 GB, CUDA 12.8, PyTorch 2.11. Native timings are
+`stems-split` inference after loading the GGUF. The reference timings start after loading its
+checkpoints. Peak MiB are device-wide samples, including the runtime and driver allocations.
+
+| Variant and fixture | Native encoding | Native time / peak | Meta dtype | Meta time / peak |
+| --- | --- | ---: | --- | ---: |
+| Small `medium`, 4.50 s | mixed F16 | 8.94 s / 1,998 MiB | BF16 | 17.29 s / 3,684 MiB |
+| Small `medium`, 4.50 s | mixed F16 | 7.22 s / 1,998 MiB | FP32 | 19.73 s / 7,134 MiB |
+| Small `medium`, 4.50 s | F32 | 14.27 s / 2,758 MiB | FP32 | 19.73 s / 7,134 MiB |
+| Large `highest`, 1.25 s | mixed F16 | 34.49 s / 3,504 MiB | BF16 | 30.01 s / 7,820 MiB |
+| Large `highest`, 1.25 s | F32 | 103.80 s / 5,370 MiB | FP32, tiled | 57.67 s / 6,790 MiB |
+| Dereverb `highest`, 1.25 s with synthetic room reflections | mixed F16 | 8.93 s / 3,216 MiB | BF16 | 17.81 s / 7,558 MiB |
+
+Small's mixed F16 outputs scored 35.8–64.6 dB SNR per stem against Meta FP32. Its F32
+outputs scored 59.9–81.8 dB. The comparison with Meta BF16 scored 22.3–51.8 dB on Small
+and 34.5–50.6 dB on dereverb. Large's signal was assigned almost entirely to `other`.
+In the BF16 comparison, `other` scored 45.6 dB SNR. Error RMS for the three near-silent
+stems was at least 46 dB below mixture RMS, with per-stem SNR from −0.8 to 2.6 dB. In the
+FP32 comparison, `other` scored 74.5 dB SNR. Error RMS for the three quiet stems was at
+least 79 dB below mixture RMS, with per-stem SNR from 8.8 to 26.8 dB.
+
+The untiled Large FP32 reference saturated device VRAM on this MSI and was stopped. Its
+tiled comparison uses the same model with groups of 32 independent sequences. The runs
+measure numerical agreement on synthetic signals. Listening quality on complete songs
+and inference on other GPU backends remain unmeasured.
+
+The existing F32 HTDemucs checkpoint completed the same 4.50 s fixture in one CUDA run
+at 9.66 s and 826 MiB peak. The CPU and CUDA test suites each passed all six checks. The
+CUDA C ABI and asynchronous server endpoint produced byte-identical Small WAVs. The C ABI
+also passed cancellation between chunks and preserved the frame count and sample rate of
+a 48 kHz mono input while returning stereo stems.
