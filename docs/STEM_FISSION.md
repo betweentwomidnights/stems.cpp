@@ -58,6 +58,26 @@ python tests/stem_fission_parity.py --model v1-Small --seconds 4.5 \
 selects FP32 PyTorch, and `--reference-tile 32` limits the number of independent sequences it
 evaluates at once when the full FP32 activations exceed GPU memory. Use `--min-snr` for a
 per-stem comparison or `--max-mix-error-db` to bound the discrepancy relative to the mixture.
+The harness applies the CLI's input clamp to both sides so a float WAV decoded from MP3
+can be used for sample-aligned comparisons.
+
+## Vulkan profiling
+
+Build with `-DSTEMS_VULKAN=ON` and select the target GPU with `STEMS_GPU` when more than
+one is present. Compare warm `stems-split` runs with the same GGUF, input and quality.
+Keep a separate run for per-operation GPU timings. On PowerShell, set
+`$env:GGML_VK_PERF_LOGGER = '1'` and `$env:GGML_VK_PERF_LOGGER_FREQUENCY = '100000'`
+to print the aggregate profile when the backend shuts down. Remove these variables
+for end-to-end measurements because profiling adds synchronization.
+
+On a six-second Small test excerpt on the RTX 5070, the original Vulkan profile spent
+33% of recorded GPU time in matrix multiplications, 30% in adds and copies, and 5% in
+flash attention. Grouping tile submissions, applying conditioning before each band tile
+is written, and using the smallest supported spectral head width reduced warm inference
+from about 5.0 s to 4.4 s with identical WAVs on that fixture. These graph changes use
+shared ggml operations. Metal performance still needs measurement on Apple hardware.
+On a separate two-second Large run, sampled device memory peaked at 3,596 MiB before
+and 3,794 MiB after the changes. The two Large runs also produced identical WAVs.
 
 ## MSI measurements
 

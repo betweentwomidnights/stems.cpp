@@ -20,6 +20,7 @@ using Allocator = std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)>;
 
 constexpr int head_dim = 64;
 constexpr int n_layers = 8;
+constexpr int tiles_per_graph = 4;
 
 struct Config {
     int encoder_dim, encoder_depth, dim, heads, bands, spectral_dim, spectral_heads;
@@ -60,36 +61,46 @@ struct Storage {
 };
 
 class Graph {
-    static constexpr int nodes = 512;
+    static constexpr int nodes_per_tile = 512;
     ggml_backend_t backend_;
     ggml_gallocr_t alloc_;
-    Context ctx_{ggml_init({nodes * 2 * ggml_tensor_overhead() + ggml_graph_overhead_custom(nodes, false),
-                           nullptr, true}), ggml_free};
+    Context ctx_;
+    ggml_cgraph* graph_;
 
 public:
-    Graph(ggml_backend_t backend, ggml_gallocr_t alloc) : backend_(backend), alloc_(alloc) {
+    Graph(ggml_backend_t backend, ggml_gallocr_t alloc, int tiles)
+        : backend_(backend), alloc_(alloc),
+          ctx_(ggml_init({tiles * nodes_per_tile * 2 * ggml_tensor_overhead() +
+                         ggml_graph_overhead_custom(tiles * nodes_per_tile, false), nullptr, true}), ggml_free) {
         if (!ctx_) throw std::bad_alloc();
+        graph_ = ggml_new_graph_custom(*this, tiles * nodes_per_tile, false);
     }
 
     operator ggml_context*() const { return ctx_.get(); }
 
     bool supports(Tensor op) const { return ggml_backend_supports_op(backend_, op); }
 
-    void write(Tensor result, Tensor dest) const {
-        Tensor copy = ggml_cpy(*this, result, dest);
-        auto* graph = ggml_new_graph_custom(*this, nodes, false);
-        ggml_build_forward_expand(graph, copy);
-        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
-            Tensor node = ggml_graph_node(graph, i);
+    void copy_to(Tensor result, Tensor dest) const {
+        ggml_build_forward_expand(graph_, ggml_cpy(*this, result, dest));
+    }
+
+    void compute() const {
+        for (int i = 0; i < ggml_graph_n_nodes(graph_); ++i) {
+            Tensor node = ggml_graph_node(graph_, i);
             if (!supports(node)) {
                 throw std::runtime_error(std::string("Stem Fission: ") + ggml_backend_name(backend_) +
                                          " does not support " + ggml_op_desc(node));
             }
         }
-        if (!ggml_gallocr_alloc_graph(alloc_, graph))
+        if (!ggml_gallocr_alloc_graph(alloc_, graph_))
             throw std::runtime_error("Stem Fission: cannot allocate graph workspace");
         std::string error;
-        if (!graph_compute_checked(backend_, graph, "Stem Fission", error)) throw std::runtime_error(error);
+        if (!graph_compute_checked(backend_, graph_, "Stem Fission", error)) throw std::runtime_error(error);
+    }
+
+    void write(Tensor result, Tensor dest) const {
+        copy_to(result, dest);
+        compute();
     }
 };
 
@@ -158,17 +169,23 @@ Tensor attention(const Graph& g, Tensor q, Tensor k, Tensor v, bool mixed_precis
     const auto d = q->ne[0];
     const float scale = 1.f / std::sqrt((float)d);
     if (mixed_precision) {
-        Tensor fq = q, fk = k, fv = v;
-        if (d < head_dim) { // pad 24- and 32-wide spectral heads for CUDA flash attention
-            const int pad = head_dim - (int)d;
-            fq = ggml_pad(g, q, pad, 0, 0, 0);
-            fk = ggml_pad(g, k, pad, 0, 0, 0);
-            fv = ggml_pad(g, v, pad, 0, 0, 0);
-        }
         Tensor mask = bias ? ggml_cast(g, bias, GGML_TYPE_F16) : nullptr;
-        Tensor y = ggml_flash_attn_ext(g, fq, ggml_cast(g, fk, GGML_TYPE_F16),
-                                       ggml_cast(g, fv, GGML_TYPE_F16), mask, scale, 0, 0);
-        if (g.supports(y)) return d < head_dim ? ggml_cont(g, channel_slice(g, y, 0, (int)d)) : y;
+        auto flash = [&](Tensor fq, Tensor fk, Tensor fv) {
+            return ggml_flash_attn_ext(g, fq, ggml_cast(g, fk, GGML_TYPE_F16),
+                                        ggml_cast(g, fv, GGML_TYPE_F16), mask, scale, 0, 0);
+        };
+        Tensor y = flash(q, k, v);
+        if (g.supports(y)) return y;
+
+        // Spectral heads are 24 or 32 wide. Use the smallest supported width
+        // to limit extra padding, copies and attention work.
+        for (const int width : {32, head_dim}) {
+            if (width <= d) continue;
+            const int pad = width - (int)d;
+            y = flash(ggml_pad(g, q, pad, 0, 0, 0), ggml_pad(g, k, pad, 0, 0, 0),
+                      ggml_pad(g, v, pad, 0, 0, 0));
+            if (g.supports(y)) return ggml_cont(g, channel_slice(g, y, 0, (int)d));
+        }
     }
     Tensor scores = ggml_scale(g, ggml_mul_mat(g, k, q), scale);
     if (bias) scores = ggml_add(g, scores, bias);
@@ -205,9 +222,9 @@ class Network {
         return std::make_unique<Storage>(backend_, d, t, b, type);
     }
 
-    Graph graph() const {
+    Graph graph(int tiles = 1) const {
         if (options_.should_cancel && options_.should_cancel()) throw Cancelled();
-        return {backend_, alloc_.get()};
+        return {backend_, alloc_.get(), tiles};
     }
 
     Tensor spectral_attention(const Graph& g, const std::string& name, Tensor x, int queries) const {
@@ -236,19 +253,23 @@ class Network {
         // There are two 3x3 convolutions around frame-independent attention.
         // Keep both halo frames so each committed frame sees its exact neighbors.
         constexpr int tile = 32;
-        for (int off = 0; off < frames; off += tile) {
-            const int count = std::min(tile, frames - off);
-            const int lo = std::max(0, off - 2), hi = std::min(frames, off + count + 2);
-            auto g = graph();
-            auto x = slice(g, input, lo, hi - lo);
-            x = ggml_cont(g, ggml_permute(g, x, 2, 0, 1, 3));
-            x = conv2(g, w_, name + ".conv_in", x, c_.spectral_dim, 3, 3, 1, 1, 1);
-            if (encode) x = norm(g, w_, name + ".norm_in", x, 1e-6f);
-            x = spectral_attention(g, name + ".attention", x, query);
-            x = ggml_cont(g, ggml_permute(g, x, 2, 0, 1, 3));
-            x = conv2(g, w_, name + ".conv_out", x, output_channels, 3, 3, 1, 1, 1);
-            if (encode) x = norm(g, w_, name + ".norm_out", x, 1e-6f);
-            g.write(slice(g, x, off - lo, count), slice(g, out->tensor, off, count));
+        for (int start = 0; start < frames; start += tile * tiles_per_graph) {
+            auto g = graph(tiles_per_graph);
+            const int end = std::min(frames, start + tile * tiles_per_graph);
+            for (int off = start; off < end; off += tile) {
+                const int count = std::min(tile, end - off);
+                const int lo = std::max(0, off - 2), hi = std::min(frames, off + count + 2);
+                auto x = slice(g, input, lo, hi - lo);
+                x = ggml_cont(g, ggml_permute(g, x, 2, 0, 1, 3));
+                x = conv2(g, w_, name + ".conv_in", x, c_.spectral_dim, 3, 3, 1, 1, 1);
+                if (encode) x = norm(g, w_, name + ".norm_in", x, 1e-6f);
+                x = spectral_attention(g, name + ".attention", x, query);
+                x = ggml_cont(g, ggml_permute(g, x, 2, 0, 1, 3));
+                x = conv2(g, w_, name + ".conv_out", x, output_channels, 3, 3, 1, 1, 1);
+                if (encode) x = norm(g, w_, name + ".norm_out", x, 1e-6f);
+                g.copy_to(slice(g, x, off - lo, count), slice(g, out->tensor, off, count));
+            }
+            g.compute();
         }
         return out;
     }
@@ -289,7 +310,7 @@ class Network {
         return norm(g, w_, name + ".norm", ggml_add(g, x, y), 1e-24f);
     }
 
-    Store axial(const std::string& name, Tensor input, bool time) const {
+    Store axial(const std::string& name, Tensor input, bool time, Tensor residual = nullptr) const {
         const int length = (int)input->ne[time ? 2 : 1], batch = (int)input->ne[time ? 1 : 2];
         auto out = storage(c_.dim, (int)input->ne[1], (int)input->ne[2]);
         auto positions = storage(length, 1, 1, GGML_TYPE_I32);
@@ -297,13 +318,27 @@ class Network {
         std::iota(indices.begin(), indices.end(), 0);
         positions->set(indices.data());
         const int tile = std::min(32, std::max(1, 8192 / length));
-        for (int off = 0; off < batch; off += tile) {
-            const int count = std::min(tile, batch - off);
-            auto g = graph();
+        for (int start = 0; start < batch; start += tile * tiles_per_graph) {
+            // Keep whole attention sequences within each tile and share one
+            // graph submission across several independent tiles.
+            auto g = graph(tiles_per_graph);
+            const int end = std::min(batch, start + tile * tiles_per_graph);
             Tensor x = time ? frame_band_swap(g, input) : input;
-            Tensor y = axial_block(g, name, ggml_cont(g, slice(g, x, off, count)), positions->tensor, time);
             Tensor dest = time ? frame_band_swap(g, out->tensor) : out->tensor;
-            g.write(y, slice(g, dest, off, count));
+            for (int off = start; off < end; off += tile) {
+                const int count = std::min(tile, end - off);
+                Tensor y = axial_block(g, name, ggml_cont(g, slice(g, x, off, count)), positions->tensor, time);
+                // The band pass batches frames. Add their encoder conditioning
+                // before writing the tile, omitting frames beyond the encoder's input.
+                if (residual && off < residual->ne[2]) {
+                    const int active = std::min(count, (int)residual->ne[2] - off);
+                    Tensor r = slice(g, residual, off, active);
+                    if (active < count) r = ggml_pad(g, r, 0, 0, count - active, 0);
+                    y = ggml_add(g, y, r);
+                }
+                g.copy_to(y, slice(g, dest, off, count));
+            }
+            g.compute();
         }
         return out;
     }
@@ -491,8 +526,7 @@ class Network {
             stride = next_stride;
             const std::string layer = name + ".layers." + std::to_string(i);
             x = axial(layer + ".time", x->tensor, true);
-            x = axial(layer + ".band", x->tensor, false);
-            x = conditioned(x->tensor, residuals[i + 1]->tensor);
+            x = axial(layer + ".band", x->tensor, false, residuals[i + 1]->tensor);
         }
         return spectral(name, x->tensor, mask_channels, false);
     }
