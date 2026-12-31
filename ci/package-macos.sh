@@ -220,6 +220,10 @@ done
 otool -arch x86_64 -L "$STAGE/libstems.dylib" | grep -q Metal.framework && fail "the x86_64 slice links Metal"
 otool -arch arm64 -L "$STAGE/libstems.dylib" | grep -q Metal.framework || fail "the arm64 slice does not link Metal"
 
+# No folder of the build machine: on a maintainer's Mac it names the account.
+paths="$(grep -rlaF -e "$ROOT/" -e "$HOME/" "$STAGE" || true)"
+[ -z "$paths" ] || fail "the package contains this machine's folder paths: $paths"
+
 # --- sign -------------------------------------------------------------------
 #
 # Hardened runtime with no entitlements: nothing here JITs or loads foreign code. The
