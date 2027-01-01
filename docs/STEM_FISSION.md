@@ -95,6 +95,40 @@ operations and checks backend support before using the strided inputs.
 | Profiling and VRAM sampling off, repeat | 150.10 s | 142.67 s |
 | VRAM sampled, reverse run order | 143.31 s | 157.37 s |
 
+### Axial feed-forward Vulkan kernel experiment
+
+The shared ggml experiment specializes the cooperative-matrix kernel for the
+broadcast-weight down projection at `M=512`, `N=256`, `K=2048`, and `batch=32`.
+Its tile is 128 output channels by 64 tokens, with 64 K elements per step and
+128 invocations. The batch already fills the GPU with output tiles, so one
+workgroup can finish each tile and store the F32 result directly. This changes
+the grouping of the F16 partial sums from the original split-K path. Enable the
+experiment with `GGML_VK_ENABLE_F16_BATCH_MATMUL=1` in a build of ggml review
+commit `4678a3a2` on `feature/vulkan-batched-f16-matmul`.
+
+The matched profiles of the six-second Large `highest` excerpt on the RTX 5070
+Laptop GPU recorded 1.103 ms per call for that shape before and 0.754 ms after.
+Across 5,400 calls, its GPU time went from 5.96 s to 4.07 s. The 801-token
+projection had comparable timings in both profiles. The tuning is scoped to
+the 256-token shape. With profiling off, the final build took 151.39 s with
+tuning disabled and 151.33 s with it enabled. That pair measured a kernel gain
+and essentially equal end-to-end inference times. The earlier trial that also
+tuned the 801-token cases took 163.74 s before and 180.04 s after.
+
+The final tuned WAVs scored 45.75–65.43 dB SNR against the original Vulkan WAVs
+and 28.56–37.22 dB against Meta BF16. The parity harness passed the 23 dB
+per-stem SNR floor, the −32 dB mixture-relative error limit, and the mixture
+residual check. Explicit F32 accumulation produced the same values across the
+isolated projection shapes with the tuning flag off and on.
+
+For a Metal port, build with `-DSTEMS_METAL=ON` and use the same ggml `MUL_MAT`
+graph with broadcast F16 weights and F32 activations. Profile the matrix-multiply
+dispatch in `ggml-metal-ops.cpp` for `M=512`, `K=2048`, `N=256/801`, and batch
+sizes `32/10/6`. Tune Metal's threadgroup tiles using its own occupancy and
+preserve its accumulation contract. Use the original Metal path and the cached
+Meta BF16 output as parity references on the same clip. Apple hardware is
+needed to verify the port.
+
 ## MSI measurements
 
 Windows 11, RTX 5070 Laptop GPU with 8 GB, CUDA 12.8, PyTorch 2.11. Native timings are
