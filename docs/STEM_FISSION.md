@@ -174,6 +174,43 @@ the axial projections use 256 or 801 tokens. The full matrix-matrix store needs
 both the broadcast bias and the matching residual tile. Validate the two adds
 in order and compare with the same clip and Meta reference on Apple hardware.
 
+### Axial graph waits
+
+A full six-second Large `highest` run on the RTX 5070 Laptop GPU used 3,708
+graph evaluations and took 163.03 s with host and GPU timestamps enabled.
+The graph evaluations accounted for 138.30 s. Vulkan recorded 57.80 s inside
+compute command-buffer intervals after merging overlaps, and 69.61 s from each
+graph's first GPU timestamp to its last. Host calls to prepare and submit the
+command buffers and fence markers took 0.71 s. The GPU intervals include device
+stalls and can overlap host recording. The profiler added two timestamps per
+command buffer and read them after the existing completion fence.
+
+The first graph of each axial pass accounted for 55.25 s outside the GPU
+envelopes. Its median outside time was 125.55 ms, compared with about 0.4 ms for
+the following graphs in the pass. Grouping a whole pass in the same graph
+reduced one-window evaluations from 1,236 to 372. The grouped graph preserved
+the exact attention sequences and tile shapes, and the four WAVs matched byte
+for byte.
+
+Larger groups alone took roughly 50 s on the single-window test. Reusing the
+two axial activation buffers took 30.45 s with four tiles per graph and 29.65 s
+with the whole pass grouped. With four-tile groups, the axial time between
+first submit and fence completion that fell outside the GPU envelopes dropped
+from 19.74 s to 1.53 s on that window when the activation buffers were reused.
+
+With both changes, the full profiled run took 106.84 s across 1,116 graph
+evaluations. Vulkan recorded 7,618 compute command buffers, down from 35,968,
+and axial graph time outside the GPU envelopes fell from 56.36 s to 4.35 s.
+The ggml graph allocator's workspace was 402.1 MiB in both runs. With the
+profilers off, the new build took 108.72 s. Baseline runs took 229.44 s and
+174.02 s. All full-clip WAVs matched the original Vulkan outputs byte for byte
+and passed the Meta BF16 parity checks at 28.09–37.41 dB SNR per stem.
+
+Allocation reuse and graph grouping use shared ggml APIs. Mixed-precision GPU
+runs group up to 32 axial tiles. Each axis completes before the next reuses its
+input buffer. Metal uses the same model path. Its timing and parity are pending
+an Apple run.
+
 ## MSI measurements
 
 Windows 11, RTX 5070 Laptop GPU with 8 GB, CUDA 12.8, PyTorch 2.11. Native timings are

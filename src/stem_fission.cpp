@@ -21,6 +21,7 @@ using Allocator = std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)>;
 constexpr int head_dim = 64;
 constexpr int n_layers = 8;
 constexpr int tiles_per_graph = 4;
+constexpr int gpu_axial_tiles_per_graph = 32;
 
 struct Config {
     int encoder_dim, encoder_depth, dim, heads, bands, spectral_dim, spectral_heads;
@@ -329,21 +330,24 @@ class Network {
         return norm(g, w_, name + ".norm", ggml_add(g, y, x), 1e-24f);
     }
 
-    Store axial(const std::string& name, Tensor input, bool time, Tensor residual = nullptr) const {
+    void axial(const std::string& name, Tensor input, Tensor output, bool time, Tensor residual = nullptr) const {
         const int length = (int)input->ne[time ? 2 : 1], batch = (int)input->ne[time ? 1 : 2];
-        auto out = storage(c_.dim, (int)input->ne[1], (int)input->ne[2]);
         auto positions = storage(length, 1, 1, GGML_TYPE_I32);
         std::vector<int32_t> indices(length);
         std::iota(indices.begin(), indices.end(), 0);
         positions->set(indices.data());
         const int tile = std::min(32, std::max(1, 8192 / length));
-        for (int start = 0; start < batch; start += tile * tiles_per_graph) {
+        const auto device = ggml_backend_get_device(backend_);
+        const auto type = device ? ggml_backend_dev_type(device) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        const bool gpu = type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        const int group = gpu && mixed_precision_ ? gpu_axial_tiles_per_graph : tiles_per_graph;
+        for (int start = 0; start < batch; start += tile * group) {
             // Keep whole attention sequences within each tile and share one
-            // graph submission across several independent tiles.
-            auto g = graph(tiles_per_graph);
-            const int end = std::min(batch, start + tile * tiles_per_graph);
+            // graph evaluation across independent tiles.
+            const int end = std::min(batch, start + tile * group);
+            auto g = graph((end - start + tile - 1) / tile);
             Tensor x = time ? frame_band_swap(g, input) : input;
-            Tensor dest = time ? frame_band_swap(g, out->tensor) : out->tensor;
+            Tensor dest = time ? frame_band_swap(g, output) : output;
             for (int off = start; off < end; off += tile) {
                 const int count = std::min(tile, end - off);
                 Tensor y = axial_block(g, name, ggml_cont(g, slice(g, x, off, count)), positions->tensor, time);
@@ -359,7 +363,6 @@ class Network {
             }
             g.compute();
         }
-        return out;
     }
 
     Store adapter(const std::string& name, Tensor features, int stride) const {
@@ -531,9 +534,11 @@ class Network {
         Tensor embedding = c_.refine ? expect(w_, name + ".pass_embedding", c_.dim, 3) : nullptr;
         x = conditioned(x->tensor, residuals[0]->tensor, embedding, pass);
         std::vector<Store> skips;
+        Store axial_scratch;
         int stride = 1;
         for (int i = 0; i < n_layers; ++i) {
             const int next_stride = c_.strides[i];
+            if (next_stride != stride) axial_scratch.reset();
             if (next_stride > stride) {
                 auto down = downsample(name + ".downsample." + std::to_string(skips.size()), x->tensor);
                 skips.push_back(std::move(x));
@@ -544,9 +549,12 @@ class Network {
             }
             stride = next_stride;
             const std::string layer = name + ".layers." + std::to_string(i);
-            x = axial(layer + ".time", x->tensor, true);
-            x = axial(layer + ".band", x->tensor, false, residuals[i + 1]->tensor);
+            if (!axial_scratch) axial_scratch = storage(c_.dim, (int)x->tensor->ne[1], (int)x->tensor->ne[2]);
+            // The time pass completes before the band pass overwrites x.
+            axial(layer + ".time", x->tensor, axial_scratch->tensor, true);
+            axial(layer + ".band", axial_scratch->tensor, x->tensor, false, residuals[i + 1]->tensor);
         }
+        axial_scratch.reset();
         return spectral(name, x->tensor, mask_channels, false);
     }
 
