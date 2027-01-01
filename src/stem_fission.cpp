@@ -325,7 +325,8 @@ class Network {
         }
         y = linear(g, w_, name + ".feed_forward.1", norm(g, w_, name + ".feed_forward.0", x, 1e-24f), 4 * d);
         y = linear(g, w_, name + ".feed_forward.3", ggml_gelu_erf(g, y), d);
-        return norm(g, w_, name + ".norm", ggml_add(g, x, y), 1e-24f);
+        // Put the biased projection first for backend writeback fusion.
+        return norm(g, w_, name + ".norm", ggml_add(g, y, x), 1e-24f);
     }
 
     Store axial(const std::string& name, Tensor input, bool time, Tensor residual = nullptr) const {

@@ -129,6 +129,51 @@ preserve its accumulation contract. Use the original Metal path and the cached
 Meta BF16 output as parity references on the same clip. Apple hardware is
 needed to verify the port.
 
+### Projection bias and residual writeback
+
+With GPU timestamp logging off, the six-second Large `highest` stage profile took
+167.73 s. The two axial stages totaled 112.50 s, the spectral encoder and decoder
+18.59 s, and the shared audio encoder 6.74 s. STFT, spectral packing, masking and
+inverse STFT totaled 6.62 s. The stage timers produced the same four WAVs as the
+ordinary build.
+
+Within those stages, 3,708 graph evaluations spent 17.40 s recording and submitting
+commands and 123.13 s in backend synchronization, including waits for GPU work.
+Graph support checks and workspace allocation took 0.32 s.
+The separate GPU timestamp run recorded 22.92 s in matrix multiplies, 10.32 s in
+adds, 5.51 s in GELU, 5.00 s in fused RMS normalization and multiplication, and
+4.15 s in flash attention. These measurements use separate timing runs and the
+backend timings are nested within the stage timings.
+
+The model expresses the writeback as `MUL_MAT → ADD(channel bias) → ADD(residual)`
+with F32 adds in that order. The Vulkan experiment recognizes that graph pattern
+and performs the adds in the cooperative-matrix store or the split-K reduction.
+Enable it with `GGML_VK_ENABLE_MATMUL_BIAS_RESIDUAL=1` in a build of ggml review
+commit `1a56a5a2` on `feature/vulkan-matmul-bias-residual`.
+
+On the same excerpt with one window for GPU profiling, 3,672 projection fusions
+replaced 7,344 standalone adds. The number of standalone `ADD` dispatches fell
+from 22,910 to 15,566, and all four WAVs matched byte for byte. Isolated trials
+of the two main projection chains also matched exactly with fusion enabled and
+took 10–26% less time across two runs.
+
+| Full excerpt, GPU timestamp logging off | Baseline | Fusion |
+| --- | ---: | ---: |
+| Fusion ran first | 152.94 s | 159.91 s |
+| Baseline ran first | 158.83 s | 156.65 s |
+
+The full-clip timings varied in both directions. Each run produced four
+byte-identical WAVs against the original Vulkan outputs, and the Meta BF16 parity
+checks passed at 28.09–37.41 dB per stem. The isolated tests also matched with
+forced Stream-K and when explicitly requesting F32 accumulation.
+
+For Metal, the same pattern can feed the full matrix-matrix store in
+`kernels/mul_mm.metal` and `kernels/mul_mm_tensor.metal`. The existing few-row
+MMA residual fusion shows how the Metal matcher hands off the residual, while
+the axial projections use 256 or 801 tokens. The full matrix-matrix store needs
+both the broadcast bias and the matching residual tile. Validate the two adds
+in order and compare with the same clip and Meta reference on Apple hardware.
+
 ## MSI measurements
 
 Windows 11, RTX 5070 Laptop GPU with 8 GB, CUDA 12.8, PyTorch 2.11. Native timings are
