@@ -62,6 +62,10 @@ and pyyaml for DrumSep):
 
 See [docs/MDX.md](docs/MDX.md) for the pinned sources, the chunking each one follows and parity.
 
+Meta Stem Fission runs natively with local GGUFs converted from the official checkpoints.
+See [Stem Fission conversion and validation](docs/STEM_FISSION.md) for the three variants,
+their quality settings, and how to run them through the CLI, C ABI, or server.
+
 See [docs/PARITY.md](docs/PARITY.md) for the numbers and how to reproduce them.
 
 ## Build

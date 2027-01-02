@@ -133,7 +133,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT MSVC)
 endif()
 add_subdirectory(ggml)
 
-add_library(stems STATIC src/separator.cpp src/htdemucs.cpp src/roformer.cpp src/vr.cpp src/tfc_tdf.cpp src/backend_loader.cpp)
+add_library(stems STATIC
+    src/separator.cpp src/htdemucs.cpp src/roformer.cpp src/vr.cpp src/tfc_tdf.cpp
+    src/stem_fission.cpp src/backend_loader.cpp)
 target_include_directories(stems PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(stems PUBLIC ggml ${CMAKE_DL_LIBS})
 # The archive is stems_core so it never shares a file name with libstems: on MSVC stems.dll's

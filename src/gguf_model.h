@@ -399,6 +399,7 @@ inline GgufModel load_gguf(const char* path, ggml_backend_t backend = nullptr) {
     }
 
     m.buf = ggml_backend_alloc_ctx_tensors(m.ctx, m.backend);
+    if (!m.buf && !reads.empty()) throw gguf_error("cannot allocate weight buffer for " + std::string(path));
 
     std::vector<char> tmp;
     for (const TensorRead& r : reads) {

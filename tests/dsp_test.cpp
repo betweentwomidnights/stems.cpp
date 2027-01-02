@@ -7,6 +7,7 @@
 //   - the resampler reproduces a sine at the new rate and is a no-op at the same rate.
 #include "audio.h"
 #include "stft.h"
+#include "stem_fission_dsp.h"
 #include "wav.h"
 
 #include <cmath>
@@ -125,6 +126,37 @@ int main() {
         for (int i = 1000; i < out_n - 1000; i++)
             m = std::max(m, std::fabs(y[i] - 0.5 * std::sin(2 * M_PI * 1000.0 * i / 44100)));
         check(out_n == 44100 && m < 1e-3, "48 kHz -> 44.1 kHz, 1 kHz sine", m, 1e-3);
+    }
+
+    printf("Stem Fission encoder front end\n");
+    {
+        namespace sf = st::fission;
+        // torchaudio 2.11 default resample followed by Meta's log_mel_spectrogram.
+        std::vector<float> x(2205);
+        x[173] = 0.5f;
+        x[2116] = -0.25f;
+        const auto y = sf::encoder_resample(x);
+        const int samples[] = {89, 92, 94, 98, 1148, 1150, 1152, 1154};
+        const float want[] = {-.0002793285f, .0113739343f, .2593742609f, -.0036833624f,
+                              .0043952554f, .0230952855f, -.0959136412f, -.0111401817f};
+        double error = 0;
+        for (int i = 0; i < 8; ++i) error = std::max(error, std::fabs((double)y[samples[i]] - want[i]));
+        check(y.size() == 1200 && error < 2e-6, "encoder resample phases", error, 2e-6);
+
+        int steps;
+        const auto mel = sf::log_mel(x, steps);
+        const int indices[] = {0, 25, 80, 128, 178, 356, 399, 489};
+        const float mel_want[] = {-.07966596f, -.36654267f, -.17295206f, -.55340225f,
+                                  -.52713770f, -3.66704321f, -1.09119046f, -1.06939316f};
+        error = 0;
+        for (int i = 0; i < 8; ++i) error = std::max(error, std::fabs((double)mel[indices[i]] - mel_want[i]));
+        check(steps == 1 && mel.size() == 512 && error < 2e-5, "Slaney log-mel patches", error, 2e-5);
+
+        const auto reflect = sf::plan_chunks(9 * sf::rate, 4 * sf::rate, true);
+        const auto anchor = sf::plan_chunks(9 * sf::rate, 2 * sf::rate, false);
+        check(reflect.padding == 4 * sf::rate && reflect.starts == std::vector<int>{0, 176400, 352800, 529200} &&
+              anchor.padding == 0 && anchor.starts == std::vector<int>{0, 44100},
+              "reflected and end-anchored chunk schedules", 0, 0);
     }
 
     printf(failures ? "FAIL: %d check(s)\n" : "PASS\n", failures);
